@@ -1,0 +1,555 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>GUNNER — Retro Shooter</title>
+<link href="https://fonts.googleapis.com/css2?family=Press+Start+2P&display=swap" rel="stylesheet">
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { background: #000; display: flex; justify-content: center; align-items: center; min-height: 100vh; }
+canvas { display: block; cursor: crosshair; image-rendering: pixelated; image-rendering: crisp-edges; max-width: 100vw; max-height: 100vh; }
+</style>
+</head>
+<body>
+<canvas id="gameCanvas" width="800" height="600"></canvas>
+<script>
+// ── CONSTANTS ──────────────────────────────────────────────────────────────
+const CW = 800, CH = 600, P = 3;
+const PLAYER_SPEED = 185, GUN_LEN = 24, FIRE_RATE = 0.18;
+const BULLET_SPEED_P = 560, BULLET_SPEED_E = 220;
+const BULLET_DMG_P = 15, PLAYER_MAX_HP = 100, INV_DUR = 0.9;
+
+const STATE = { MENU:'MENU', PLAYING:'PLAYING', TRANS:'TRANS', GAMEOVER:'GAMEOVER', VICTORY:'VICTORY' };
+
+const LEVELS = [
+  { num:1, name:'SECTOR 1',
+    waves:[[{t:'grunt',n:5}],[{t:'grunt',n:8}],[{t:'grunt',n:12}]],
+    si:1.5, bg:'#0d0d1a', grid:'#1a1a30', accent:'#e94560' },
+  { num:2, name:'SECTOR 2',
+    waves:[[{t:'grunt',n:6},{t:'tank',n:1}],[{t:'grunt',n:8},{t:'dasher',n:3}],[{t:'tank',n:2},{t:'dasher',n:5}]],
+    si:1.2, bg:'#0a0a1f', grid:'#16163a', accent:'#f5a623' },
+  { num:3, name:'SECTOR 3',
+    waves:[[{t:'grunt',n:10},{t:'dasher',n:3}],[{t:'tank',n:3},{t:'shooter',n:2}],
+           [{t:'grunt',n:8},{t:'shooter',n:4},{t:'dasher',n:3}],
+           [{t:'tank',n:2},{t:'shooter',n:3},{t:'dasher',n:5}]],
+    si:1.0, bg:'#0a1520', grid:'#12202e', accent:'#00e5ff' }
+];
+
+const EDEFS = {
+  grunt:  { hp:30,  spd:90,  dmg:10, sc:100, col:'#cc2222', dk:'#881111', sz:16 },
+  tank:   { hp:120, spd:45,  dmg:25, sc:300, col:'#4a6741', dk:'#2a3a21', sz:24 },
+  dasher: { hp:20,  spd:65,  dmg:15, sc:200, col:'#00aaaa', dk:'#005566', sz:14 },
+  shooter:{ hp:40,  spd:50,  dmg:8,  sc:250, col:'#7733bb', dk:'#3a1166', sz:16 }
+};
+
+// ── INPUT ──────────────────────────────────────────────────────────────────
+class InputHandler {
+  constructor(canvas) {
+    this.keys = {};
+    this.mouse = { x: CW/2, y: CH/2, down: false, clicked: false };
+    window.addEventListener('keydown', e => {
+      this.keys[e.code] = true;
+      if (['ArrowUp','ArrowDown','ArrowLeft','ArrowRight',' '].includes(e.key)) e.preventDefault();
+    });
+    window.addEventListener('keyup', e => { this.keys[e.code] = false; });
+    canvas.addEventListener('mousemove', e => {
+      const r = canvas.getBoundingClientRect();
+      this.mouse.x = (e.clientX - r.left) * (CW / r.width);
+      this.mouse.y = (e.clientY - r.top)  * (CH / r.height);
+    });
+    canvas.addEventListener('mousedown', e => { if (e.button===0) { this.mouse.down=true; this.mouse.clicked=true; } });
+    canvas.addEventListener('mouseup',   e => { if (e.button===0) this.mouse.down=false; });
+  }
+  isDown(c) { return !!this.keys[c]; }
+  click() { const v=this.mouse.clicked; this.mouse.clicked=false; return v; }
+}
+
+// ── PARTICLES ─────────────────────────────────────────────────────────────
+class Particle {
+  constructor(x,y,vx,vy,col,sz,life) {
+    Object.assign(this,{x,y,vx,vy,col,sz,life,age:0,alive:true});
+  }
+  update(dt) {
+    this.age+=dt; if(this.age>=this.life){this.alive=false;return;}
+    this.x+=this.vx*dt; this.y+=this.vy*dt;
+    this.vx*=0.87; this.vy*=0.87;
+  }
+  draw(ctx) {
+    const t=1-this.age/this.life, s=this.sz*t;
+    if(s<0.5)return;
+    ctx.globalAlpha=t*0.9; ctx.fillStyle=this.col;
+    ctx.fillRect(Math.round(this.x-s/2),Math.round(this.y-s/2),Math.ceil(s),Math.ceil(s));
+    ctx.globalAlpha=1;
+  }
+}
+function spawnBlood(x,y,n,pts) {
+  const cols=['#cc0000','#aa0000','#ff2222','#880000'];
+  for(let i=0;i<n;i++){const a=Math.random()*Math.PI*2,s=35+Math.random()*120;pts.push(new Particle(x,y,Math.cos(a)*s,Math.sin(a)*s,cols[i%4],3+Math.random()*5,0.3+Math.random()*0.3));}
+}
+function spawnMuzzle(x,y,angle,pts) {
+  const cols=['#ffff00','#ff8800','#ffffff','#ffcc00'];
+  for(let i=0;i<7;i++){const a=angle+(Math.random()-0.5)*0.9,s=100+Math.random()*200;pts.push(new Particle(x,y,Math.cos(a)*s,Math.sin(a)*s,cols[i%4],2+Math.random()*4,0.07+Math.random()*0.1));}
+}
+function spawnBoom(x,y,col,n,pts) {
+  for(let i=0;i<n;i++){const a=Math.random()*Math.PI*2,s=50+Math.random()*190;const c=Math.random()>0.35?col:'#ffffff';pts.push(new Particle(x,y,Math.cos(a)*s,Math.sin(a)*s,c,4+Math.random()*9,0.5+Math.random()*0.5));}
+}
+
+// ── BULLET ────────────────────────────────────────────────────────────────
+class Bullet {
+  constructor(x,y,angle,fromPlayer) {
+    this.x=x; this.y=y;
+    const sp=fromPlayer?BULLET_SPEED_P:BULLET_SPEED_E;
+    this.vx=Math.cos(angle)*sp; this.vy=Math.sin(angle)*sp;
+    this.fp=fromPlayer; this.dmg=fromPlayer?BULLET_DMG_P:8;
+    this.alive=true; this.life=fromPlayer?1.8:3.0; this.age=0; this.r=5;
+  }
+  update(dt) {
+    this.age+=dt; if(this.age>=this.life){this.alive=false;return;}
+    this.x+=this.vx*dt; this.y+=this.vy*dt;
+    if(this.x<-30||this.x>CW+30||this.y<-30||this.y>CH+30)this.alive=false;
+  }
+  draw(ctx) {
+    if(this.fp){
+      ctx.fillStyle='#ffffaa'; ctx.fillRect(this.x-5,this.y-5,10,10);
+      ctx.fillStyle='#ffff00'; ctx.fillRect(this.x-3,this.y-3,6,6);
+    } else {
+      ctx.fillStyle='#ff6600'; ctx.fillRect(this.x-5,this.y-5,10,10);
+      ctx.fillStyle='#ffaa00'; ctx.fillRect(this.x-3,this.y-3,6,6);
+    }
+  }
+}
+
+// ── ENEMY ─────────────────────────────────────────────────────────────────
+class Enemy {
+  constructor(x,y,type,scale) {
+    this.x=x; this.y=y; this.type=type;
+    const d=EDEFS[type]; const s=scale||1;
+    this.hp=Math.round(d.hp*s); this.maxHp=this.hp;
+    this.spd=d.spd*(1+(s-1)*0.5);
+    this.dmg=d.dmg; this.sc=d.sc; this.col=d.col; this.dk=d.dk; this.sz=d.sz;
+    this.alive=true; this.dead=false; this.hurtT=0; this.deathT=-1;
+    this.af=0; this.at=0;
+    if(type==='dasher'){this.dashState='idle';this.dashT=0;this.dashA=0;this.baseSpd=this.spd;this.dashSpd=320;}
+    if(type==='shooter'){this.fireT=1+Math.random()*1.5;this.prefDist=185;}
+  }
+  update(dt,px,py,bullets,pts) {
+    if(this.deathT>=0){this.deathT+=dt;if(this.deathT>=0.5)this.dead=true;return;}
+    if(this.hurtT>0)this.hurtT-=dt;
+    this.at+=dt; if(this.at>=0.14){this.at=0;this.af=(this.af+1)%4;}
+    const dx=px-this.x,dy=py-this.y,dist=Math.sqrt(dx*dx+dy*dy);
+    const nx=dist>0?dx/dist:0, ny=dist>0?dy/dist:0;
+    if(this.type==='grunt'||this.type==='tank'){
+      this.x+=nx*this.spd*dt; this.y+=ny*this.spd*dt;
+    } else if(this.type==='dasher'){
+      if(this.dashState==='idle'){
+        if(dist<200){this.dashState='charging';this.dashT=0.75;this.dashA=Math.atan2(dy,dx);}
+        else{this.x+=nx*this.baseSpd*dt;this.y+=ny*this.baseSpd*dt;}
+      } else if(this.dashState==='charging'){
+        this.dashT-=dt;
+        this.x+=Math.cos(this.dashA)*this.dashSpd*dt;
+        this.y+=Math.sin(this.dashA)*this.dashSpd*dt;
+        if(this.dashT<=0){this.dashState='cooldown';this.dashT=1.5;}
+      } else {
+        this.dashT-=dt;
+        this.x+=nx*this.baseSpd*0.4*dt; this.y+=ny*this.baseSpd*0.4*dt;
+        if(this.dashT<=0)this.dashState='idle';
+      }
+    } else if(this.type==='shooter'){
+      if(dist>this.prefDist+25){this.x+=nx*this.spd*dt;this.y+=ny*this.spd*dt;}
+      else if(dist<this.prefDist-25){this.x-=nx*this.spd*dt;this.y-=ny*this.spd*dt;}
+      this.fireT-=dt;
+      if(this.fireT<=0){this.fireT=2.5;bullets.push(new Bullet(this.x,this.y,Math.atan2(dy,dx),false));}
+    }
+    this.x=Math.max(this.sz,Math.min(CW-this.sz,this.x));
+    this.y=Math.max(this.sz,Math.min(CH-this.sz,this.y));
+  }
+  hit(amt,pts) {
+    if(this.deathT>=0)return false;
+    this.hp-=amt; this.hurtT=0.1; spawnBlood(this.x,this.y,4,pts);
+    if(this.hp<=0){this.deathT=0;spawnBoom(this.x,this.y,this.col,14,pts);return true;}
+    return false;
+  }
+  draw(ctx) {
+    if(this.deathT>=0)return;
+    const hurt=this.hurtT>0;
+    const sf=c=>{ctx.fillStyle=hurt?'#ffffff':c;};
+    ctx.save(); ctx.translate(Math.round(this.x),Math.round(this.y));
+    const f=this.af;
+    if(this.type==='grunt'){
+      sf('#f4a460'); ctx.fillRect(-P*1.5,-P*4,P*3,P*3);
+      sf(this.col); ctx.fillRect(-P*2,-P,P*4,P*4);
+      sf(this.dk); ctx.fillRect(-P*3.5,-P,P*1.5,P*3); ctx.fillRect(P*2,-P,P*1.5,P*3);
+      sf('#333366'); ctx.fillRect(-P*2,P*3,P*2,P*(f===1?3.5:2.2)); ctx.fillRect(0,P*3,P*2,P*(f===3?3.5:2.2));
+    } else if(this.type==='tank'){
+      sf('#8b7355'); ctx.fillRect(-P*2.5,-P*5,P*5,P*3);
+      sf(this.col); ctx.fillRect(-P*3.5,-P*2,P*7,P*6);
+      sf(this.dk); ctx.fillRect(-P*6,-P*2,P*2.5,P*5); ctx.fillRect(P*3.5,-P*2,P*2.5,P*5);
+      sf('#1a1a00'); ctx.fillRect(-P*3,P*4,P*2.5,P*(f===1?3:2)); ctx.fillRect(P*.5,P*4,P*2.5,P*(f===3?3:2));
+    } else if(this.type==='dasher'){
+      if(this.dashState==='charging'){ctx.globalAlpha=0.22;sf(this.col);const bx=-Math.cos(this.dashA)*P*6,by=-Math.sin(this.dashA)*P*6;ctx.fillRect(bx-P*1.5,by-P*4,P*3,P*8);ctx.globalAlpha=1;}
+      sf('#88eeff'); ctx.fillRect(-P,-P*5.5,P*2,P*2.5);
+      sf(this.col); ctx.fillRect(-P*1.5,-P*3,P*3,P*5);
+      sf('#005588'); ctx.fillRect(-P*1.5,P*2,P*1.5,P*(f===1?3:2)); ctx.fillRect(0,P*2,P*1.5,P*(f===3?3:2));
+    } else if(this.type==='shooter'){
+      sf('#dd99ff'); ctx.fillRect(-P*1.5,-P*4,P*3,P*3);
+      sf(this.col); ctx.fillRect(-P*2,-P,P*4,P*4);
+      sf(this.dk); ctx.fillRect(P*2,0,P*4,P*1.5);
+      sf('#220044'); ctx.fillRect(-P*2,P*3,P*2,P*(f===1?3:2)); ctx.fillRect(0,P*3,P*2,P*(f===3?3:2));
+    }
+    ctx.restore();
+    if(this.hp<this.maxHp||this.type==='tank'){
+      const bw=this.sz*2.2,bx=this.x-bw/2,by=this.y-this.sz-9;
+      ctx.fillStyle='#222'; ctx.fillRect(bx,by,bw,4);
+      const r=this.hp/this.maxHp;
+      ctx.fillStyle=r>0.5?'#44cc44':r>0.25?'#ffaa00':'#ff2222';
+      ctx.fillRect(bx,by,bw*r,4);
+    }
+  }
+}
+
+// ── PLAYER ────────────────────────────────────────────────────────────────
+class Player {
+  constructor() {
+    this.x=CW/2; this.y=CH/2;
+    this.hp=PLAYER_MAX_HP; this.maxHp=PLAYER_MAX_HP;
+    this.angle=0; this.fireCD=0;
+    this.wf=0; this.wt=0;
+    this.muzzleT=0; this.invT=0; this.hurtT=0;
+    this.alive=true; this.sz=14;
+  }
+  update(dt,inp,bullets,pts) {
+    let mx=0,my=0;
+    if(inp.isDown('ArrowLeft')||inp.isDown('KeyA'))mx-=1;
+    if(inp.isDown('ArrowRight')||inp.isDown('KeyD'))mx+=1;
+    if(inp.isDown('ArrowUp')||inp.isDown('KeyW'))my-=1;
+    if(inp.isDown('ArrowDown')||inp.isDown('KeyS'))my+=1;
+    const mag=Math.sqrt(mx*mx+my*my);
+    if(mag>0){mx/=mag;my/=mag;}
+    this.x+=mx*PLAYER_SPEED*dt; this.y+=my*PLAYER_SPEED*dt;
+    this.x=Math.max(this.sz,Math.min(CW-this.sz,this.x));
+    this.y=Math.max(this.sz,Math.min(CH-this.sz,this.y));
+    if(mag>0){this.wt+=dt;if(this.wt>=0.12){this.wt=0;this.wf=(this.wf+1)%4;}}
+    this.angle=Math.atan2(inp.mouse.y-this.y,inp.mouse.x-this.x);
+    this.fireCD-=dt;
+    if(inp.mouse.down&&this.fireCD<=0)this.shoot(bullets,pts);
+    if(this.muzzleT>0)this.muzzleT-=dt;
+    if(this.invT>0)this.invT-=dt;
+    if(this.hurtT>0)this.hurtT-=dt;
+  }
+  shoot(bullets,pts) {
+    this.fireCD=FIRE_RATE;
+    const mx=this.x+Math.cos(this.angle)*GUN_LEN;
+    const my=this.y+Math.sin(this.angle)*GUN_LEN;
+    bullets.push(new Bullet(mx,my,this.angle,true));
+    this.muzzleT=0.07; spawnMuzzle(mx,my,this.angle,pts);
+  }
+  damage(amt,pts,sk) {
+    if(this.invT>0)return;
+    this.hp-=amt; this.hurtT=0.15; this.invT=INV_DUR;
+    sk.trigger(8,0.35); spawnBlood(this.x,this.y,6,pts);
+    if(this.hp<=0){this.hp=0;this.alive=false;}
+  }
+  draw(ctx) {
+    const hurt=this.hurtT>0;
+    const flash=this.invT>0&&Math.floor(this.invT*8)%2===0;
+    if(flash)ctx.globalAlpha=0.3;
+    ctx.save(); ctx.translate(Math.round(this.x),Math.round(this.y));
+    const sf=c=>{ctx.fillStyle=hurt?'#ffffff':c;};
+    // shadow
+    if(!flash){ctx.fillStyle='rgba(0,0,0,0.25)';ctx.fillRect(-P*2.5,P*4,P*5,P);}
+    // head
+    sf('#f4a460'); ctx.fillRect(-Math.round(P*1.5),-P*4,P*3,P*3);
+    if(!hurt){ctx.fillStyle='#000';ctx.fillRect(-P,-P*3.3,P*.7,P*.7);ctx.fillRect(P*.3,-P*3.3,P*.7,P*.7);}
+    // torso
+    sf('#4a7c59'); ctx.fillRect(-P*2,-P,P*4,P*4);
+    // legs
+    sf('#2a2a4a');
+    const f=this.wf;
+    ctx.fillRect(-P*2,P*3,P*2,P*(f===1?3.5:2.2));
+    ctx.fillRect(0,P*3,P*2,P*(f===3?3.5:2.2));
+    // boots
+    sf('#111122');
+    ctx.fillRect(-P*2.5,P*3+P*(f===1?3.5:2.2),P*2.5,P);
+    ctx.fillRect(-P*.5,P*3+P*(f===3?3.5:2.2),P*2.5,P);
+    // gun arm (rotated)
+    ctx.rotate(this.angle);
+    sf('#4a7c59'); ctx.fillRect(P*.5,-P*.7,P*3,P*1.5);
+    sf('#555'); ctx.fillRect(P*3.5,-P,P*4.5,P*1.5); ctx.fillRect(P*3.5,-P*2,P*1.5,P);
+    // muzzle flash
+    if(this.muzzleT>0){
+      ctx.fillStyle='#ffffff'; ctx.fillRect(P*7.5,-P*2.5,P*2,P*5);
+      ctx.fillStyle='#ffff00'; ctx.fillRect(P*7,-P*1.5,P*3,P*3);
+    }
+    ctx.restore();
+    if(flash)ctx.globalAlpha=1;
+  }
+}
+
+// ── SCREEN SHAKE ──────────────────────────────────────────────────────────
+const sk = {
+  i:0, dur:0, ox:0, oy:0,
+  trigger(i,d){if(i>this.i){this.i=i;this.dur=d;}},
+  update(dt){
+    if(this.dur>0){this.dur-=dt;const t=Math.max(0,this.dur)*this.i;this.ox=(Math.random()*2-1)*t;this.oy=(Math.random()*2-1)*t;
+    if(this.dur<=0){this.i=0;this.ox=0;this.oy=0;}}
+  }
+};
+
+// ── LEVEL MANAGER ─────────────────────────────────────────────────────────
+class LevelMgr {
+  constructor(){this.li=0;this.wi=0;this.q=[];this.st=0;this.wct=-1;this.done=false;this.allDone=false;this.bannerT=0;}
+  get lv(){return LEVELS[this.li];}
+  start(li){this.li=li;this.wi=0;this.done=false;this._wave(0);}
+  _wave(wi){
+    this.wi=wi;
+    this.q=[];
+    for(const g of this.lv.waves[wi]) for(let i=0;i<g.n;i++) this.q.push(g.t);
+    for(let i=this.q.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[this.q[i],this.q[j]]=[this.q[j],this.q[i]];}
+    this.st=0.7; this.wct=-1; this.bannerT=2.2;
+  }
+  update(dt,enemies){
+    if(this.bannerT>0)this.bannerT-=dt;
+    if(this.q.length>0){
+      this.st-=dt;
+      if(this.st<=0){
+        this.st=this.lv.si;
+        const type=this.q.shift();
+        const scale=1+this.li*0.15;
+        const e=new Enemy(0,0,type,scale);
+        const edge=Math.floor(Math.random()*4);
+        switch(edge){case 0:e.x=Math.random()*CW;e.y=-40;break;case 1:e.x=CW+40;e.y=Math.random()*CH;break;case 2:e.x=Math.random()*CW;e.y=CH+40;break;default:e.x=-40;e.y=Math.random()*CH;}
+        enemies.push(e);
+      }
+    }
+    if(this.q.length===0&&enemies.length===0){
+      if(this.wct<0){this.wct=1.8;}
+      else{this.wct-=dt;if(this.wct<=0){
+        const nw=this.wi+1;
+        if(nw<this.lv.waves.length){this._wave(nw);}
+        else{this.done=true;if(this.li>=LEVELS.length-1)this.allDone=true;}
+      }}
+    }
+  }
+}
+
+// ── GAME STATE ─────────────────────────────────────────────────────────────
+const canvas=document.getElementById('gameCanvas');
+const ctx=canvas.getContext('2d');
+ctx.imageSmoothingEnabled=false;
+const inp=new InputHandler(canvas);
+
+let state=STATE.MENU;
+let player,enemies,bullets,pts,lm;
+let score=0,hi=0,transT=0,transLi=0;
+
+function newGame(){
+  score=0; player=new Player(); enemies=[]; bullets=[]; pts=[];
+  lm=new LevelMgr(); lm.start(0); state=STATE.PLAYING;
+}
+function nextLevel(){
+  transLi=lm.li+1; transT=3.0; state=STATE.TRANS;
+}
+function beginLevel(li){
+  player=new Player(); enemies=[]; bullets=[]; pts=[];
+  lm=new LevelMgr(); lm.start(li); state=STATE.PLAYING;
+}
+
+// ── UPDATE ────────────────────────────────────────────────────────────────
+function update(dt){
+  sk.update(dt);
+  if(state===STATE.PLAYING){play(dt);}
+  else if(state===STATE.TRANS){transT-=dt;if(transT<=0)beginLevel(transLi);}
+}
+
+function play(dt){
+  player.update(dt,inp,bullets,pts);
+  lm.update(dt,enemies);
+  for(const e of enemies) e.update(dt,player.x,player.y,bullets,pts);
+  for(const b of bullets) b.update(dt);
+  for(const p of pts) p.update(dt);
+
+  // player bullets → enemies
+  for(const b of bullets){
+    if(!b.alive||!b.fp)continue;
+    for(const e of enemies){
+      if(e.deathT>=0)continue;
+      const dx=b.x-e.x,dy=b.y-e.y;
+      if(dx*dx+dy*dy<(b.r+e.sz)*(b.r+e.sz)){
+        const killed=e.hit(b.dmg,pts);
+        if(killed){score+=e.sc;sk.trigger(3,0.2);}
+        b.alive=false; break;
+      }
+    }
+  }
+  // enemy bullets → player
+  for(const b of bullets){
+    if(!b.alive||b.fp)continue;
+    const dx=b.x-player.x,dy=b.y-player.y;
+    if(dx*dx+dy*dy<(b.r+player.sz)*(b.r+player.sz)){player.damage(b.dmg,pts,sk);b.alive=false;}
+  }
+  // enemy contact → player
+  for(const e of enemies){
+    if(e.deathT>=0)continue;
+    const dx=e.x-player.x,dy=e.y-player.y;
+    if(dx*dx+dy*dy<(e.sz+player.sz)*(e.sz+player.sz)) player.damage(e.dmg,pts,sk);
+  }
+
+  bullets=bullets.filter(b=>b.alive);
+  enemies=enemies.filter(e=>!e.dead);
+  pts=pts.filter(p=>p.alive);
+  if(pts.length>250)pts=pts.slice(-200);
+
+  if(!player.alive){hi=Math.max(hi,score);state=STATE.GAMEOVER;return;}
+  if(lm.allDone){hi=Math.max(hi,score);state=STATE.VICTORY;return;}
+  if(lm.done) nextLevel();
+}
+
+// ── DRAW ──────────────────────────────────────────────────────────────────
+function draw(){
+  ctx.fillStyle='#000'; ctx.fillRect(0,0,CW,CH);
+  if(state===STATE.MENU)     drawMenu();
+  else if(state===STATE.PLAYING)  drawPlay();
+  else if(state===STATE.TRANS)    drawTrans();
+  else if(state===STATE.GAMEOVER) drawGameOver();
+  else if(state===STATE.VICTORY)  drawVictory();
+}
+
+function drawBg(){
+  const lv=lm?lm.lv:LEVELS[0];
+  ctx.fillStyle=lv.bg; ctx.fillRect(0,0,CW,CH);
+  ctx.strokeStyle=lv.grid; ctx.lineWidth=1;
+  for(let x=0;x<CW;x+=40){ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,CH);ctx.stroke();}
+  for(let y=0;y<CH;y+=40){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(CW,y);ctx.stroke();}
+}
+
+function drawPlay(){
+  ctx.save(); ctx.translate(Math.round(sk.ox),Math.round(sk.oy));
+  drawBg();
+  for(const b of bullets) if(b.fp) b.draw(ctx);
+  for(const b of bullets) if(!b.fp) b.draw(ctx);
+  for(const e of enemies) e.draw(ctx);
+  player.draw(ctx);
+  for(const p of pts) p.draw(ctx);
+  ctx.restore();
+  drawHUD();
+  // wave banner
+  if(lm.bannerT>0){
+    const a=Math.min(1,lm.bannerT*3)*Math.min(1,lm.bannerT/0.4);
+    ctx.globalAlpha=a;
+    ctx.fillStyle='rgba(0,0,0,0.7)'; ctx.fillRect(CW/2-200,CH/2-30,400,55);
+    ctx.fillStyle=lm.lv.accent; ctx.textAlign='center';
+    ctx.font='13px "Press Start 2P",monospace';
+    ctx.fillText(`WAVE ${lm.wi+1} / ${lm.lv.waves.length}`,CW/2,CH/2+5);
+    ctx.globalAlpha=1;
+  }
+}
+
+function drawHUD(){
+  const lv=lm.lv; ctx.textAlign='left';
+  ctx.font='10px "Press Start 2P",monospace';
+  ctx.fillStyle='#aaa'; ctx.fillText(lv.name,12,20);
+  ctx.fillStyle=lv.accent; ctx.fillText(`WAVE ${lm.wi+1}/${lv.waves.length}`,12,38);
+  ctx.textAlign='right';
+  ctx.fillStyle='#ffdd44'; ctx.fillText(score,CW-12,20);
+  ctx.fillStyle='#666'; ctx.fillText(`HI ${hi}`,CW-12,38);
+  // HP bar
+  const r=player.hp/player.maxHp,bw=160,bh=16,bx=12,by=CH-32;
+  ctx.fillStyle='#222'; ctx.fillRect(bx-1,by-1,bw+2,bh+2);
+  ctx.fillStyle=r>0.5?'#44cc44':r>0.25?'#ffaa00':'#ff2222';
+  ctx.fillRect(bx,by,bw*r,bh);
+  ctx.fillStyle='#fff'; ctx.textAlign='left';
+  ctx.font='8px "Press Start 2P",monospace';
+  ctx.fillText(`HP ${player.hp}/${player.maxHp}`,bx+4,by+bh-4);
+  ctx.fillStyle='#333'; ctx.textAlign='right';
+  ctx.font='7px "Press Start 2P",monospace';
+  ctx.fillText('ARROWS/WASD MOVE  MOUSE AIM+SHOOT',CW-12,CH-10);
+}
+
+function drawMenu(){
+  ctx.fillStyle='#0d0d1a'; ctx.fillRect(0,0,CW,CH);
+  ctx.strokeStyle='#1a1a44'; ctx.lineWidth=1;
+  for(let x=0;x<CW;x+=40){ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,CH);ctx.stroke();}
+  for(let y=0;y<CH;y+=40){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(CW,y);ctx.stroke();}
+  ctx.textAlign='center';
+  ctx.font='38px "Press Start 2P",monospace';
+  ctx.fillStyle='#330011'; ctx.fillText('GUNNER',CW/2+3,138);
+  ctx.fillStyle='#e94560'; ctx.fillText('GUNNER',CW/2,135);
+  ctx.fillStyle='#ff8844'; ctx.font='11px "Press Start 2P",monospace';
+  ctx.fillText('RETRO TOP-DOWN SHOOTER',CW/2,170);
+  // play button
+  const bw=200,bh=50,bx=CW/2-100,by=210;
+  const hov=inp.mouse.x>=bx&&inp.mouse.x<=bx+bw&&inp.mouse.y>=by&&inp.mouse.y<=by+bh;
+  ctx.fillStyle=hov?'#e94560':'#881122'; ctx.fillRect(bx,by,bw,bh);
+  ctx.fillStyle='#fff'; ctx.font='15px "Press Start 2P",monospace';
+  ctx.fillText('PLAY',CW/2,by+33);
+  if(hov&&inp.click())newGame();
+  // instructions
+  ctx.fillStyle='#444466'; ctx.font='9px "Press Start 2P",monospace';
+  ctx.fillText('ARROWS / WASD — MOVE',CW/2,298);
+  ctx.fillText('MOUSE — AIM',CW/2,318);
+  ctx.fillText('LEFT CLICK — SHOOT',CW/2,338);
+  ctx.fillText('SURVIVE 3 SECTORS',CW/2,370);
+  // enemy preview
+  ctx.fillStyle='#333355'; ctx.font='8px "Press Start 2P",monospace'; ctx.fillText('ENEMIES',CW/2,405);
+  const pv=[{col:'#cc2222',lbl:'GRUNT',x:CW/2-155},{col:'#4a6741',lbl:'TANK',x:CW/2-55},{col:'#00aaaa',lbl:'DASHER',x:CW/2+50},{col:'#7733bb',lbl:'SHOOTER',x:CW/2+160}];
+  for(const e of pv){
+    ctx.fillStyle=e.col; ctx.fillRect(e.x-14,415,28,32);
+    ctx.fillStyle='#f4a460'; ctx.fillRect(e.x-8,408,16,14);
+    ctx.fillStyle='#888'; ctx.font='7px "Press Start 2P",monospace'; ctx.fillText(e.lbl,e.x,462);
+  }
+  if(hi>0){ctx.fillStyle='#ffdd44';ctx.font='9px "Press Start 2P",monospace';ctx.fillText(`HI SCORE: ${hi}`,CW/2,488);}
+  ctx.fillStyle='#222244'; ctx.font='7px "Press Start 2P",monospace';
+  ctx.fillText('3 SECTORS · WAVES OF ENEMIES · SURVIVE ALL',CW/2,CH-14);
+}
+
+function drawTrans(){
+  ctx.fillStyle='#000'; ctx.fillRect(0,0,CW,CH);
+  const lv=LEVELS[transLi]||LEVELS[LEVELS.length-1];
+  ctx.textAlign='center';
+  ctx.fillStyle=lv.accent; ctx.font='30px "Press Start 2P",monospace';
+  ctx.fillText(lv.name,CW/2,CH/2-50);
+  ctx.fillStyle='#aaa'; ctx.font='13px "Press Start 2P",monospace';
+  ctx.fillText('GET READY',CW/2,CH/2+5);
+  ctx.fillStyle='#ffdd44'; ctx.font='48px "Press Start 2P",monospace';
+  ctx.fillText(Math.ceil(transT),CW/2,CH/2+75);
+}
+
+function drawGameOver(){
+  drawBg();
+  ctx.fillStyle='rgba(80,0,0,0.7)'; ctx.fillRect(0,0,CW,CH);
+  ctx.textAlign='center';
+  ctx.fillStyle='#ff2222'; ctx.font='34px "Press Start 2P",monospace'; ctx.fillText('GAME OVER',CW/2,CH/2-85);
+  ctx.fillStyle='#ffdd44'; ctx.font='13px "Press Start 2P",monospace'; ctx.fillText(`SCORE: ${score}`,CW/2,CH/2-25);
+  ctx.fillStyle='#ff8844'; ctx.fillText(`HI SCORE: ${hi}`,CW/2,CH/2+5);
+  const bw=220,bh=50,bx=CW/2-110,by=CH/2+45;
+  const hov=inp.mouse.x>=bx&&inp.mouse.x<=bx+bw&&inp.mouse.y>=by&&inp.mouse.y<=by+bh;
+  ctx.fillStyle=hov?'#ff4444':'#881111'; ctx.fillRect(bx,by,bw,bh);
+  ctx.fillStyle='#fff'; ctx.font='13px "Press Start 2P",monospace'; ctx.fillText('TRY AGAIN',CW/2,by+32);
+  if(hov&&inp.click())newGame();
+}
+
+function drawVictory(){
+  ctx.fillStyle='#0a0a1f'; ctx.fillRect(0,0,CW,CH);
+  ctx.textAlign='center';
+  ctx.fillStyle='#ffdd44'; ctx.font='32px "Press Start 2P",monospace'; ctx.fillText('VICTORY!',CW/2,CH/2-105);
+  ctx.fillStyle='#44cc44'; ctx.font='11px "Press Start 2P",monospace'; ctx.fillText('ALL SECTORS CLEARED',CW/2,CH/2-60);
+  ctx.fillStyle='#ffdd44'; ctx.font='13px "Press Start 2P",monospace'; ctx.fillText(`FINAL SCORE: ${score}`,CW/2,CH/2-10);
+  ctx.fillStyle='#ff8844'; ctx.fillText(`HI SCORE: ${hi}`,CW/2,CH/2+20);
+  const bw=240,bh=50,bx=CW/2-120,by=CH/2+65;
+  const hov=inp.mouse.x>=bx&&inp.mouse.x<=bx+bw&&inp.mouse.y>=by&&inp.mouse.y<=by+bh;
+  ctx.fillStyle=hov?'#44cc44':'#117711'; ctx.fillRect(bx,by,bw,bh);
+  ctx.fillStyle='#fff'; ctx.font='13px "Press Start 2P",monospace'; ctx.fillText('PLAY AGAIN',CW/2,by+32);
+  if(hov&&inp.click())state=STATE.MENU;
+}
+
+// ── LOOP ──────────────────────────────────────────────────────────────────
+let last=0;
+function loop(ts){
+  const dt=Math.min((ts-last)/1000,0.05); last=ts;
+  update(dt); draw();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
